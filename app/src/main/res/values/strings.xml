@@ -1,0 +1,3 @@
+<resources>
+    <string name="accessibility_service_description">Reads screen UI hierarchy and dispatches touch gestures over USB and Wi-Fi.</string>
+</resources>
