@@ -7,26 +7,35 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 
 object NotificationHelper {
-    const val CHANNEL_PAIRING = "screenbridge_pairing"
+    const val CHANNEL_PAIRING = "screenbridge_pairing_v2"
     const val CHANNEL_UPDATES = "screenbridge_updates"
 
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
+        val soundUri = Uri.parse("android.resource://${context.packageName}/${R.raw.calm_chime}")
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+
         val pairing = NotificationChannel(
             CHANNEL_PAIRING,
             "Connection requests",
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "Alerts when a computer or controller requests access to this device."
+            description = "Alerts with a calm 2s chime when a device requests access."
             enableVibration(true)
+            setSound(soundUri, audioAttrs)
         }
         val updates = NotificationChannel(
             CHANNEL_UPDATES,
@@ -51,6 +60,7 @@ object NotificationHelper {
 
     fun showPairingRequestNotification(context: Context, request: PendingRequest) {
         ensureChannels(context)
+        CalmSound.play(context)
         if (!canNotify(context)) return
 
         val notifId = request.requestId.hashCode() and 0x7FFFFFFF
