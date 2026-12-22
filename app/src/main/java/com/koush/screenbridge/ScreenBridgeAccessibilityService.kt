@@ -16,7 +16,12 @@ class ScreenBridgeAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
-        httpServer = BridgeHttpServer(8765) { instance }.also { it.start() }
+        NotificationHelper.ensureChannels(this)
+        httpServer = BridgeHttpServer(applicationContext, 8765) { instance }.also { it.start() }
+    }
+
+    fun restartHttpServer() {
+        httpServer?.restart()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -34,10 +39,10 @@ class ScreenBridgeAccessibilityService : AccessibilityService() {
 
     fun dumpUiTreeJson(): String {
         val root = rootInActiveWindow ?: return """{"error":"No active window"}"""
-        return nodeToJson(root).toString()
+        return nodeToJson(root, 0).toString()
     }
 
-    private fun nodeToJson(node: AccessibilityNodeInfo): JSONObject {
+    private fun nodeToJson(node: AccessibilityNodeInfo, depth: Int): JSONObject {
         val obj = JSONObject()
         val rect = Rect()
         node.getBoundsInScreen(rect)
@@ -49,14 +54,16 @@ class ScreenBridgeAccessibilityService : AccessibilityService() {
         obj.put("clickable", node.isClickable)
         obj.put("bounds", "${rect.left},${rect.top},${rect.right},${rect.bottom}")
 
-        val children = JSONArray()
-        for (i in 0 until node.childCount) {
-            node.getChild(i)?.let { child ->
-                children.put(nodeToJson(child))
+        if (depth < 24) {
+            val children = JSONArray()
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { child ->
+                    children.put(nodeToJson(child, depth + 1))
+                }
             }
-        }
-        if (children.length() > 0) {
-            obj.put("children", children)
+            if (children.length() > 0) {
+                obj.put("children", children)
+            }
         }
         return obj
     }
@@ -76,6 +83,16 @@ class ScreenBridgeAccessibilityService : AccessibilityService() {
         val stroke = GestureDescription.StrokeDescription(path, 0, durationMs.coerceAtLeast(50))
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         return dispatchGesture(gesture, null, null)
+    }
+
+    fun performGlobal(action: String): Boolean {
+        val code = when (action) {
+            "back" -> GLOBAL_ACTION_BACK
+            "home" -> GLOBAL_ACTION_HOME
+            "recents" -> GLOBAL_ACTION_RECENTS
+            else -> return false
+        }
+        return performGlobalAction(code)
     }
 
     companion object {
