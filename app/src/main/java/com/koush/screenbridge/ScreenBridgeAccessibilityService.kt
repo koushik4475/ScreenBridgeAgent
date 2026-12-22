@@ -24,6 +24,14 @@ class ScreenBridgeAccessibilityService : AccessibilityService() {
         httpServer?.restart()
     }
 
+    fun setBridgeEnabled(enabled: Boolean) {
+        if (enabled) {
+            httpServer?.start()
+        } else {
+            httpServer?.stop()
+        }
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         // Events are available on-demand via rootInActiveWindow
     }
@@ -31,7 +39,7 @@ class ScreenBridgeAccessibilityService : AccessibilityService() {
     override fun onInterrupt() {}
 
     override fun onDestroy() {
-        httpServer?.stop()
+        httpServer?.shutdown()
         httpServer = null
         if (instance === this) instance = null
         super.onDestroy()

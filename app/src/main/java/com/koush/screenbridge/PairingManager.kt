@@ -49,8 +49,25 @@ class PairingManager private constructor(context: Context) {
     private val sessionClients = LinkedHashMap<String, TrustedClient>() // Allow Once
     private val trustedClients = LinkedHashMap<String, TrustedClient>() // Always Allow (persisted)
 
+    @Volatile
+    private var activeClientId: String? = null
+    @Volatile
+    private var activeClientName: String? = null
+    @Volatile
+    private var activeLastSeenMs: Long = 0L
+
     val deviceId: String
     val deviceModel: String = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+
+    var bridgeEnabled: Boolean
+        get() = prefs.getBoolean(KEY_BRIDGE_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_BRIDGE_ENABLED, value).apply()
+            if (!value) {
+                synchronized(lock) { clearActiveLockLocked() }
+            }
+            notifyListeners()
+        }
 
     var wifiEnabled: Boolean
         get() = prefs.getBoolean(KEY_WIFI_ENABLED, false)
@@ -114,11 +131,27 @@ class PairingManager private constructor(context: Context) {
             list.removeAll { now - it > RATE_WINDOW_MS }
             if (list.isEmpty()) ipIter.remove()
         }
+        if (activeClientId != null && now - activeLastSeenMs > ACTIVE_LOCK_IDLE_MS) {
+            clearActiveLockLocked()
+        }
+    }
+
+    private fun clearActiveLockLocked() {
+        activeClientId = null
+        activeClientName = null
+        activeLastSeenMs = 0L
+    }
+
+    sealed class AuthResult {
+        data class Ok(val client: TrustedClient) : AuthResult()
+        object Unauthorized : AuthResult()
+        data class Locked(val connectedName: String) : AuthResult()
     }
 
     sealed class CreateResult {
         data class Created(val request: PendingRequest) : CreateResult()
         data class RateLimited(val reason: String) : CreateResult()
+        data class Locked(val connectedName: String) : CreateResult()
     }
 
     fun createRequest(clientNameRaw: String?, clientIp: String): CreateResult {
@@ -133,8 +166,12 @@ class PairingManager private constructor(context: Context) {
         val created: PendingRequest
         synchronized(lock) {
             cleanupLocked(now)
+            val lockedName = activeClientName
+            if (lockedName != null) {
+                return CreateResult.Locked(lockedName)
+            }
             val existingPending = pending.values.firstOrNull {
-                it.clientIp == safeIp && it.status == PairingDecision.PENDING
+                it.clientIp == safeIp && it.clientName == safeName && it.status == PairingDecision.PENDING
             }
             if (existingPending != null) {
                 return CreateResult.Created(existingPending)
@@ -251,19 +288,51 @@ class PairingManager private constructor(context: Context) {
     }
 
     fun isValidToken(rawToken: String?): Boolean {
-        if (rawToken.isNullOrBlank()) return false
+        return authenticateAndLock(rawToken) is AuthResult.Ok
+    }
+
+    fun authenticateAndLock(rawToken: String?): AuthResult {
+        if (rawToken.isNullOrBlank()) return AuthResult.Unauthorized
         val hash = sha256(rawToken.trim())
+        val now = System.currentTimeMillis()
+        var newlyLocked = false
+        val result: AuthResult
+        synchronized(lock) {
+            cleanupLocked(now)
+            val match = sessionClients.values.firstOrNull { constantTimeEquals(it.tokenHash, hash) }
+                ?: trustedClients.values.firstOrNull { constantTimeEquals(it.tokenHash, hash) }
+            if (match == null) {
+                return AuthResult.Unauthorized
+            }
+            val currentId = activeClientId
+            if (currentId != null && currentId != match.clientId) {
+                return AuthResult.Locked(activeClientName ?: "Another device")
+            }
+            if (currentId == null) {
+                activeClientId = match.clientId
+                activeClientName = match.clientName
+                newlyLocked = true
+            }
+            activeLastSeenMs = now
+            result = AuthResult.Ok(match)
+        }
+        if (newlyLocked) notifyListeners()
+        return result
+    }
+
+    fun getConnectedDeviceName(): String? {
         val now = System.currentTimeMillis()
         synchronized(lock) {
             cleanupLocked(now)
-            val matchSession = sessionClients.values.any {
-                constantTimeEquals(it.tokenHash, hash)
-            }
-            if (matchSession) return true
-            return trustedClients.values.any {
-                constantTimeEquals(it.tokenHash, hash)
-            }
+            return activeClientName
         }
+    }
+
+    fun disconnectActiveDevice() {
+        synchronized(lock) {
+            clearActiveLockLocked()
+        }
+        notifyListeners()
     }
 
     fun getPendingRequests(): List<PendingRequest> {
@@ -287,6 +356,7 @@ class PairingManager private constructor(context: Context) {
 
     fun revokeClient(clientId: String) {
         synchronized(lock) {
+            if (activeClientId == clientId) clearActiveLockLocked()
             sessionClients.remove(clientId)
             if (trustedClients.remove(clientId) != null) {
                 saveTrustedClientsLocked()
@@ -297,6 +367,7 @@ class PairingManager private constructor(context: Context) {
 
     fun revokeAll() {
         synchronized(lock) {
+            clearActiveLockLocked()
             sessionClients.clear()
             trustedClients.clear()
             saveTrustedClientsLocked()
@@ -366,10 +437,12 @@ class PairingManager private constructor(context: Context) {
     companion object {
         private const val PREFS_NAME = "screenbridge_pairing_prefs"
         private const val KEY_DEVICE_ID = "device_id"
+        private const val KEY_BRIDGE_ENABLED = "bridge_enabled"
         private const val KEY_WIFI_ENABLED = "wifi_enabled"
         private const val KEY_TRUSTED_CLIENTS = "trusted_clients"
         private const val PENDING_TTL_MS = 60_000L
         private const val SESSION_TTL_MS = 30 * 60_000L
+        private const val ACTIVE_LOCK_IDLE_MS = 10 * 60_000L
         private const val RATE_WINDOW_MS = 60_000L
         private const val MAX_REQUESTS_PER_MIN = 5
 

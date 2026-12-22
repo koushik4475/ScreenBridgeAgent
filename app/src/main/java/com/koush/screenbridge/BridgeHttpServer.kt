@@ -19,13 +19,18 @@ class BridgeHttpServer(
 ) {
     private val pairing = PairingManager.getInstance(context)
     private var serverSocket: ServerSocket? = null
-    private val executor = Executors.newCachedThreadPool()
+    private val executor = Executors.newFixedThreadPool(16)
     @Volatile
     private var running = false
     @Volatile
     private var boundHost = "127.0.0.1"
 
+    @Synchronized
     fun start() {
+        if (!pairing.bridgeEnabled) {
+            stop()
+            return
+        }
         val desiredHost = if (pairing.wifiEnabled) "0.0.0.0" else "127.0.0.1"
         if (running && boundHost == desiredHost) return
         if (running) stop()
@@ -44,11 +49,13 @@ class BridgeHttpServer(
         }
     }
 
+    @Synchronized
     fun restart() {
         stop()
-        start()
+        if (pairing.bridgeEnabled) start()
     }
 
+    @Synchronized
     fun stop() {
         running = false
         try {
@@ -58,8 +65,16 @@ class BridgeHttpServer(
         serverSocket = null
     }
 
+    fun shutdown() {
+        stop()
+        executor.shutdownNow()
+    }
+
+    fun isRunning(): Boolean = running
+
     private fun handleClient(socket: Socket) {
         socket.use { s ->
+            try { s.soTimeout = 10_000 } catch (_: Exception) {}
             val clientIp = s.inetAddress?.hostAddress ?: "unknown"
             val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
             val requestLine = reader.readLine() ?: return
@@ -110,6 +125,8 @@ class BridgeHttpServer(
                 path == "/status" && method == "GET" -> {
                     val json = JSONObject().apply {
                         put("serviceConnected", service != null)
+                        put("bridgeEnabled", pairing.bridgeEnabled)
+                        put("connectedDevice", pairing.getConnectedDeviceName() ?: JSONObject.NULL)
                         put("deviceId", pairing.deviceId)
                         put("model", pairing.deviceModel)
                         put("version", BuildConfig.VERSION_NAME)
@@ -118,6 +135,7 @@ class BridgeHttpServer(
                         put("wifiEnabled", pairing.wifiEnabled)
                         put("wifiIp", getLocalIpAddress())
                         put("authRequired", true)
+                        put("exclusiveLock", true)
                     }
                     200 to json.toString(2)
                 }
@@ -133,6 +151,12 @@ class BridgeHttpServer(
                         ?: "Remote Controller"
 
                     when (val result = pairing.createRequest(clientName, clientIp)) {
+                        is PairingManager.CreateResult.Locked -> {
+                            423 to JSONObject().apply {
+                                put("error", "Busy: already connected to ${result.connectedName}")
+                                put("connectedDevice", result.connectedName)
+                            }.toString()
+                        }
                         is PairingManager.CreateResult.RateLimited -> {
                             429 to JSONObject().put("error", result.reason).toString()
                         }
@@ -172,13 +196,21 @@ class BridgeHttpServer(
                     }
                 }
 
-                // All control/read routes require a valid approved Bearer token
+                // All control/read routes require a valid approved Bearer token & exclusive lock
                 path == "/tree" || path == "/tap" || path == "/swipe" || path == "/action" -> {
-                    if (!pairing.isValidToken(bearerToken)) {
-                        401 to """{"error":"Unauthorized. Call POST /pair and approve on the phone first.","pairEndpoint":"/pair"}"""
-                    } else if (service == null) {
-                        503 to """{"error":"AccessibilityService not enabled"}"""
-                    } else {
+                    when (val auth = pairing.authenticateAndLock(bearerToken)) {
+                        is PairingManager.AuthResult.Unauthorized -> {
+                            401 to """{"error":"Unauthorized. Call POST /pair and approve on the phone first.","pairEndpoint":"/pair"}"""
+                        }
+                        is PairingManager.AuthResult.Locked -> {
+                            423 to JSONObject().apply {
+                                put("error", "Busy: already connected to ${auth.connectedName}. Disconnect it on the phone first.")
+                                put("connectedDevice", auth.connectedName)
+                            }.toString()
+                        }
+                        is PairingManager.AuthResult.Ok -> if (service == null) {
+                            503 to """{"error":"AccessibilityService not enabled"}"""
+                        } else {
                         when {
                             path == "/tree" && method == "GET" -> {
                                 200 to service.dumpUiTreeJson()
@@ -218,6 +250,7 @@ class BridgeHttpServer(
                             else -> 405 to """{"error":"Method not allowed"}"""
                         }
                     }
+                    }
                 }
 
                 else -> {
@@ -234,6 +267,7 @@ class BridgeHttpServer(
                 404 -> "Not Found"
                 405 -> "Method Not Allowed"
                 408 -> "Request Timeout"
+                423 -> "Locked"
                 429 -> "Too Many Requests"
                 else -> "Service Unavailable"
             }

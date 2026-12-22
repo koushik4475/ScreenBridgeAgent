@@ -192,29 +192,70 @@ class MainActivity : AppCompatActivity() {
         statusContainer.removeAllViews()
 
         val running = ScreenBridgeAccessibilityService.instance != null
+        val bridgeOn = pairing.bridgeEnabled
+        val connectedName = pairing.getConnectedDeviceName()
         val ip = BridgeHttpServer.getLocalIpAddress()
         val wifiOn = pairing.wifiEnabled
         val usbCmd = "adb -s <SERIAL> forward tcp:8765 tcp:8765"
 
         val statusBody = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         statusBody.addView(TextView(this).apply {
-            text = "Accessibility Service: ${if (running) "CONNECTED" else "DISABLED"}"
-            textSize = 15f
+            text = "Bridge: ${if (!running) "SERVICE DISABLED" else if (bridgeOn) "ON (Listening)" else "OFF (Paused)"}"
+            textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
         })
         statusBody.addView(TextView(this).apply {
+            text = if (connectedName != null) {
+                "Connected to: $connectedName (other devices blocked)"
+            } else if (bridgeOn && running) {
+                "Connected to: Waiting for device (single-device lock)"
+            } else {
+                "Connected to: None"
+            }
+            textSize = 13f
+            setPadding(0, 6, 0, 12)
+        })
+
+        // Master Turn ON / OFF button
+        statusBody.addView(Button(this).apply {
+            text = if (bridgeOn) "Turn OFF Bridge" else "Turn ON Bridge"
+            setOnClickListener {
+                val next = !bridgeOn
+                pairing.bridgeEnabled = next
+                ScreenBridgeAccessibilityService.instance?.setBridgeEnabled(next)
+                Toast.makeText(
+                    this@MainActivity,
+                    if (next) "Bridge turned ON" else "Bridge turned OFF (all connections blocked)",
+                    Toast.LENGTH_SHORT
+                ).show()
+                renderState()
+            }
+        })
+
+        if (connectedName != null) {
+            statusBody.addView(Button(this).apply {
+                text = "Disconnect $connectedName"
+                setOnClickListener {
+                    pairing.disconnectActiveDevice()
+                    Toast.makeText(this@MainActivity, "Disconnected $connectedName", Toast.LENGTH_SHORT).show()
+                    renderState()
+                }
+            })
+        }
+
+        statusBody.addView(TextView(this).apply {
             text = if (wifiOn) {
-                "Mode: USB + Wi-Fi (http://$ip:8765)"
+                "Mode: USB + Wi-Fi (http://$ip:8765) · Use trusted Wi-Fi only"
             } else {
                 "Mode: USB only (127.0.0.1:8765)"
             }
             textSize = 13f
-            setPadding(0, 8, 0, 8)
+            setPadding(0, 12, 0, 6)
         })
         statusBody.addView(TextView(this).apply {
             text = "Multi-phone USB: $usbCmd"
             textSize = 12f
-            setPadding(0, 0, 0, 16)
+            setPadding(0, 0, 0, 14)
         })
 
         val wifiRow = LinearLayout(this).apply {
