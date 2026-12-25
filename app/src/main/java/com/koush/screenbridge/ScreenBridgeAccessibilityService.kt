@@ -2,16 +2,32 @@ package com.koush.screenbridge
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class ScreenBridgeAccessibilityService : AccessibilityService() {
 
     private var httpServer: BridgeHttpServer? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val screenshotExecutor = Executors.newSingleThreadExecutor()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -41,6 +57,7 @@ class ScreenBridgeAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         httpServer?.shutdown()
         httpServer = null
+        screenshotExecutor.shutdownNow()
         if (instance === this) instance = null
         super.onDestroy()
     }
@@ -60,6 +77,8 @@ class ScreenBridgeAccessibilityService : AccessibilityService() {
         obj.put("desc", node.contentDescription?.toString() ?: "")
         obj.put("id", node.viewIdResourceName ?: "")
         obj.put("clickable", node.isClickable)
+        if (node.isEditable) obj.put("editable", true)
+        if (node.isFocused) obj.put("focused", true)
         obj.put("bounds", "${rect.left},${rect.top},${rect.right},${rect.bottom}")
 
         if (depth < 24) {
@@ -101,6 +120,180 @@ class ScreenBridgeAccessibilityService : AccessibilityService() {
             else -> return false
         }
         return performGlobalAction(code)
+    }
+
+    fun performTypeText(text: String, forcePaste: Boolean, submit: Boolean): JSONObject {
+        val result = JSONObject()
+        val target = findInputTarget()
+        if (target == null) {
+            return result.apply {
+                put("ok", false)
+                put("error", "No active window or focused input target found")
+            }
+        }
+
+        var ok = false
+        var method = "none"
+
+        if (!forcePaste && target.isEditable) {
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            }
+            ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            if (ok) method = "set_text"
+        }
+
+        if (!ok) {
+            val copied = setClipboardTextOnMain(text)
+            if (copied) {
+                ok = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                if (!ok) {
+                    val root = rootInActiveWindow
+                    if (root != null && root != target) {
+                        ok = root.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                    }
+                }
+                method = if (ok) "clipboard_paste" else "clipboard_copied_only"
+            }
+        }
+
+        var submitted = false
+        if (submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            submitted = target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }
+
+        return result.apply {
+            put("ok", ok)
+            put("method", method)
+            put("length", text.length)
+            put("targetClass", target.className?.toString() ?: "")
+            put("editable", target.isEditable)
+            if (submit) put("submitted", submitted)
+        }
+    }
+
+    private fun findInputTarget(): AccessibilityNodeInfo? {
+        val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null) return focused
+        val root = rootInActiveWindow ?: return null
+        return findFirstEditableOrFocused(root, 0) ?: root
+    }
+
+    private fun findFirstEditableOrFocused(node: AccessibilityNodeInfo, depth: Int): AccessibilityNodeInfo? {
+        if (node.isEditable && node.isFocused) return node
+        if (depth < 24) {
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                val match = findFirstEditableOrFocused(child, depth + 1)
+                if (match != null) return match
+            }
+        }
+        return if (node.isEditable) node else null
+    }
+
+    private fun setClipboardTextOnMain(text: String): Boolean {
+        val latch = CountDownLatch(1)
+        val okRef = AtomicReference(false)
+        mainHandler.post {
+            try {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("screenbridge", text))
+                okRef.set(true)
+            } catch (_: Exception) {
+                okRef.set(false)
+            } finally {
+                latch.countDown()
+            }
+        }
+        latch.await(2, TimeUnit.SECONDS)
+        return okRef.get()
+    }
+
+    sealed class CaptureResult {
+        data class Ok(val jpegBytes: ByteArray, val width: Int, val height: Int) : CaptureResult()
+        data class Error(val httpStatus: Int, val message: String) : CaptureResult()
+    }
+
+    fun captureScreenshot(quality: Int = 75, maxWidth: Int = 1080): CaptureResult {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return CaptureResult.Error(501, "Screenshot requires Android 11+ (API 30+)")
+        }
+
+        val safeQuality = quality.coerceIn(25, 95)
+        val safeMaxWidth = maxWidth.coerceIn(240, 2560)
+        val latch = CountDownLatch(1)
+        val resultRef = AtomicReference<CaptureResult?>(null)
+
+        takeScreenshot(
+            Display.DEFAULT_DISPLAY,
+            screenshotExecutor,
+            object : TakeScreenshotCallback {
+                override fun onSuccess(screenshot: ScreenshotResult) {
+                    var hwBitmap: Bitmap? = null
+                    var swBitmap: Bitmap? = null
+                    var scaledBitmap: Bitmap? = null
+                    try {
+                        val buffer = screenshot.hardwareBuffer
+                        val colorSpace = screenshot.colorSpace
+                        try {
+                            hwBitmap = Bitmap.wrapHardwareBuffer(buffer, colorSpace)
+                        } finally {
+                            buffer.close()
+                        }
+                        if (hwBitmap == null) {
+                            resultRef.set(CaptureResult.Error(500, "Failed to wrap screenshot buffer"))
+                            return
+                        }
+                        swBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                        if (swBitmap == null) {
+                            resultRef.set(CaptureResult.Error(500, "Failed to copy screenshot bitmap"))
+                            return
+                        }
+                        val outBitmap = if (swBitmap.width > safeMaxWidth) {
+                            val ratio = safeMaxWidth.toFloat() / swBitmap.width.toFloat()
+                            val targetH = (swBitmap.height * ratio).toInt().coerceAtLeast(1)
+                            scaledBitmap = Bitmap.createScaledBitmap(swBitmap, safeMaxWidth, targetH, true)
+                            scaledBitmap
+                        } else {
+                            swBitmap
+                        }
+                        val baos = ByteArrayOutputStream()
+                        outBitmap.compress(Bitmap.CompressFormat.JPEG, safeQuality, baos)
+                        resultRef.set(
+                            CaptureResult.Ok(
+                                jpegBytes = baos.toByteArray(),
+                                width = outBitmap.width,
+                                height = outBitmap.height
+                            )
+                        )
+                    } catch (e: Exception) {
+                        resultRef.set(CaptureResult.Error(500, "Screenshot encoding failed: ${e.message}"))
+                    } finally {
+                        scaledBitmap?.takeIf { it !== swBitmap }?.recycle()
+                        swBitmap?.recycle()
+                        hwBitmap?.recycle()
+                        latch.countDown()
+                    }
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    val hint = when (errorCode) {
+                        ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR -> "internal_error"
+                        ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "no_accessibility_access"
+                        ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "rate_limited_too_frequent"
+                        ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY -> "invalid_display"
+                        else -> "error_$errorCode"
+                    }
+                    resultRef.set(CaptureResult.Error(503, "takeScreenshot failed ($hint)"))
+                    latch.countDown()
+                }
+            }
+        )
+
+        if (!latch.await(6, TimeUnit.SECONDS)) {
+            return CaptureResult.Error(504, "Screenshot timed out")
+        }
+        return resultRef.get() ?: CaptureResult.Error(500, "Empty screenshot result")
     }
 
     companion object {

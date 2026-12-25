@@ -70,6 +70,15 @@ curl -H "Authorization: Bearer <TOKEN>" http://localhost:8765/tree
 curl -H "Authorization: Bearer <TOKEN>" "http://localhost:8765/tap?x=540&y=1200"
 curl -H "Authorization: Bearer <TOKEN>" "http://localhost:8765/swipe?x1=500&y1=1600&x2=500&y2=400&duration=300"
 curl -H "Authorization: Bearer <TOKEN>" "http://localhost:8765/action?name=home"
+
+# 5. Type / paste text (e.g. into inputs or Termux)
+curl -X POST http://localhost:8765/type \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"text":"pkg update -y","paste":true,"submit":true}'
+
+# 6. Capture screenshot (Android 11+ / API 30+)
+curl -H "Authorization: Bearer <TOKEN>" "http://localhost:8765/screenshot?quality=75&maxWidth=1080" -o screen.jpg
 ```
 
 ---
