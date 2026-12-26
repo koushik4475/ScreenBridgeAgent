@@ -4,7 +4,9 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
@@ -12,12 +14,15 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
+import android.text.TextUtils
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -33,7 +38,18 @@ class ScreenBridgeAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         NotificationHelper.ensureChannels(this)
+        httpServer?.shutdown()
         httpServer = BridgeHttpServer(applicationContext, 8765) { instance }.also { it.start() }
+        notifyStateChanged()
+    }
+
+    fun ensureServerRunning() {
+        val server = httpServer
+        if (server == null) {
+            httpServer = BridgeHttpServer(applicationContext, 8765) { instance }.also { it.start() }
+        } else if (PairingManager.getInstance(applicationContext).bridgeEnabled && !server.isRunning()) {
+            server.start()
+        }
     }
 
     fun restartHttpServer() {
@@ -42,6 +58,7 @@ class ScreenBridgeAccessibilityService : AccessibilityService() {
 
     fun setBridgeEnabled(enabled: Boolean) {
         if (enabled) {
+            ensureServerRunning()
             httpServer?.start()
         } else {
             httpServer?.stop()
@@ -54,11 +71,19 @@ class ScreenBridgeAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {}
 
+    override fun onUnbind(intent: Intent?): Boolean {
+        httpServer?.stop()
+        if (instance === this) instance = null
+        notifyStateChanged()
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
         httpServer?.shutdown()
         httpServer = null
         screenshotExecutor.shutdownNow()
         if (instance === this) instance = null
+        notifyStateChanged()
         super.onDestroy()
     }
 
@@ -299,5 +324,40 @@ class ScreenBridgeAccessibilityService : AccessibilityService() {
     companion object {
         @Volatile
         var instance: ScreenBridgeAccessibilityService? = null
+
+        private val stateListeners = CopyOnWriteArrayList<() -> Unit>()
+
+        fun addStateListener(listener: () -> Unit) {
+            stateListeners.add(listener)
+        }
+
+        fun removeStateListener(listener: () -> Unit) {
+            stateListeners.remove(listener)
+        }
+
+        private fun notifyStateChanged() {
+            for (l in stateListeners) {
+                try { l() } catch (_: Exception) {}
+            }
+        }
+
+        fun isEnabledInSettings(context: Context): Boolean {
+            return try {
+                val expected = ComponentName(context, ScreenBridgeAccessibilityService::class.java)
+                val enabled = Settings.Secure.getString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                ) ?: return false
+                val splitter = TextUtils.SimpleStringSplitter(':')
+                splitter.setString(enabled)
+                while (splitter.hasNext()) {
+                    val componentName = ComponentName.unflattenFromString(splitter.next())
+                    if (componentName == expected) return true
+                }
+                false
+            } catch (_: Exception) {
+                false
+            }
+        }
     }
 }

@@ -45,6 +45,10 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread { renderState() }
     }
 
+    private val serviceStateListener: () -> Unit = {
+        runOnUiThread { renderState() }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.statusBarColor = BG_DARK
@@ -126,6 +130,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(scroll)
 
         pairing.addListener(pairingListener)
+        ScreenBridgeAccessibilityService.addStateListener(serviceStateListener)
         UpdateChecker.checkInBackground(this, force = false) { info, _ ->
             if (info != null) {
                 runOnUiThread {
@@ -138,10 +143,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        ScreenBridgeAccessibilityService.instance?.ensureServerRunning()
         renderState()
     }
 
     override fun onDestroy() {
+        ScreenBridgeAccessibilityService.removeStateListener(serviceStateListener)
         pairing.removeListener(pairingListener)
         super.onDestroy()
     }
@@ -195,6 +202,8 @@ class MainActivity : AppCompatActivity() {
     private fun renderBentoGrid() {
         bentoContainer.removeAllViews()
         val serviceOn = ScreenBridgeAccessibilityService.instance != null
+        val enabledInSettings = ScreenBridgeAccessibilityService.isEnabledInSettings(this)
+        val waitingRebind = enabledInSettings && !serviceOn
         val bridgeOn = pairing.bridgeEnabled
         val wifiOn = pairing.wifiEnabled
         val connectedName = pairing.getConnectedDeviceName()
@@ -209,9 +218,19 @@ class MainActivity : AppCompatActivity() {
         }
         val powerTile = bentoTile(
             label = "POWER",
-            value = if (!serviceOn) "OFF" else if (bridgeOn) "ON" else "PAUSED",
-            sub = if (!serviceOn) "Enable service" else if (bridgeOn) "Tap to turn OFF" else "Tap to turn ON",
-            accentColor = if (serviceOn && bridgeOn) GREEN else TEXT_MUTED,
+            value = when {
+                serviceOn && bridgeOn -> "ON"
+                serviceOn -> "PAUSED"
+                waitingRebind -> "REBIND"
+                else -> "OFF"
+            },
+            sub = when {
+                serviceOn && bridgeOn -> "Tap to turn OFF"
+                serviceOn -> "Tap to turn ON"
+                waitingRebind -> "Enabled · OS sleeping"
+                else -> "Enable service"
+            },
+            accentColor = if (serviceOn && bridgeOn) GREEN else if (waitingRebind) AMBER else TEXT_MUTED,
             marginEndPx = dp(5)
         ) {
             if (!serviceOn) {
@@ -292,9 +311,11 @@ class MainActivity : AppCompatActivity() {
         connectedContainer.removeAllViews()
         val connectedName = pairing.getConnectedDeviceName()
         val serviceOn = ScreenBridgeAccessibilityService.instance != null
+        val enabledInSettings = ScreenBridgeAccessibilityService.isEnabledInSettings(this)
+        val waitingRebind = enabledInSettings && !serviceOn
         val ip = BridgeHttpServer.getLocalIpAddress()
 
-        val card = bentoCard(strokeColor = if (connectedName != null) GREEN else BORDER)
+        val card = bentoCard(strokeColor = if (connectedName != null) GREEN else if (waitingRebind) AMBER else BORDER)
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -303,12 +324,24 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(dp(10), dp(10)).apply { marginEnd = dp(8) }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(if (connectedName != null) GREEN else if (serviceOn && pairing.bridgeEnabled) CYAN else TEXT_MUTED)
+                setColor(
+                    when {
+                        connectedName != null -> GREEN
+                        serviceOn && pairing.bridgeEnabled -> CYAN
+                        waitingRebind -> AMBER
+                        else -> TEXT_MUTED
+                    }
+                )
             }
         }
         topRow.addView(dot)
         topRow.addView(TextView(this).apply {
-            text = connectedName ?: if (!serviceOn) "Accessibility service disabled" else if (pairing.bridgeEnabled) "Waiting for connection" else "Bridge is paused"
+            text = connectedName ?: when {
+                waitingRebind -> "Waiting for Android to rebind"
+                !serviceOn -> "Accessibility service disabled"
+                pairing.bridgeEnabled -> "Waiting for connection"
+                else -> "Bridge is paused"
+            }
             textSize = 15.5f
             setTextColor(TEXT_PRIMARY)
             typeface = Typeface.DEFAULT_BOLD
@@ -322,6 +355,8 @@ class MainActivity : AppCompatActivity() {
         card.addView(TextView(this).apply {
             text = if (connectedName != null) {
                 "Other devices are blocked with 423 Locked until disconnected."
+            } else if (waitingRebind) {
+                "Permission is already ON in Settings, but MIUI/HyperOS stopped the service. Set Battery to 'No restrictions' & enable Autostart, or wait a moment for rebind."
             } else if (pairing.wifiEnabled) {
                 "Endpoint: http://$ip:8765  ·  USB: 127.0.0.1:8765"
             } else {
@@ -338,6 +373,31 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "Disconnected $connectedName", Toast.LENGTH_SHORT).show()
                 renderState()
             })
+        } else if (waitingRebind) {
+            val btnWrap = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(10), 0, 0)
+            }
+            val appInfoBtn = actionButton("App Battery Info", AMBER, BG_DARK) {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            }
+            appInfoBtn.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+            val accBtn = actionButton("Accessibility", Color.parseColor("#1E293B"), TEXT_PRIMARY) {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+            accBtn.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(6)
+            }
+            btnWrap.addView(appInfoBtn)
+            btnWrap.addView(accBtn)
+            card.addView(btnWrap)
         } else if (!serviceOn) {
             val btnWrap = LinearLayout(this).apply { setPadding(0, dp(10), 0, 0) }
             btnWrap.addView(actionButton("Open Accessibility Settings", CYAN, BG_DARK) {

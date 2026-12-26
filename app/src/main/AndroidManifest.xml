@@ -31,6 +31,7 @@
             android:name=".ScreenBridgeAccessibilityService"
             android:exported="true"
             android:label="ScreenBridge Agent"
+            android:stopWithTask="false"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
